@@ -1,0 +1,64 @@
+name: Build ILT 1.2 Signed APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ILT
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select game source
+        id: config
+        run: |
+          printf 'source=ILT_Android_release_source_v1.2.zip\napk=ILT-v1.2.apk\nartifact=ILT-1.2-APK\n' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+      - name: Install Android SDK
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Unzip project
+        run: unzip -q "${{ steps.config.outputs.source }}" -d project
+      - name: Build signed release APK
+        working-directory: project
+        env:
+          YSW_KEYSTORE_BASE64: ${{ secrets.YSW_KEYSTORE_BASE64 }}
+          YSW_KEY_PASSWORD: ${{ secrets.YSW_KEY_PASSWORD }}
+          YSW_KEYSTORE_PATH: ${{ runner.temp }}/ysw-release.p12
+        run: |
+          set -euo pipefail
+          if [[ -z "$YSW_KEYSTORE_BASE64" || -z "$YSW_KEY_PASSWORD" ]]; then
+            echo 'Missing signing secrets: YSW_KEYSTORE_BASE64 and YSW_KEY_PASSWORD' >&2
+            exit 1
+          fi
+          umask 077
+          trap 'rm -f "$YSW_KEYSTORE_PATH"' EXIT
+          printf '%s' "$YSW_KEYSTORE_BASE64" | base64 --decode > "$YSW_KEYSTORE_PATH"
+          unset YSW_KEYSTORE_BASE64
+          gradle :app:assembleRelease --no-daemon
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          apk=project/app/build/outputs/apk/release/app-release.apk
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          report=$("$signer" verify --verbose --print-certs "$apk")
+          printf '%s\n' "$report"
+          actual=$(printf '%s\n' "$report" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/{print tolower($2); exit}')
+          if [[ "$actual" != "a33c6a4fbd109150c85d5d7ac04e3ffe49eae66c6fde06b059024cbfa7186c52" ]]; then
+            echo 'Signing certificate mismatch. Do not distribute this APK.' >&2
+            exit 1
+          fi
+          mkdir -p release
+          cp "$apk" release/${{ steps.config.outputs.apk }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.config.outputs.artifact }}
+          path: release/${{ steps.config.outputs.apk }}
+          if-no-files-found: error
